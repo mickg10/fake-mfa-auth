@@ -11,8 +11,8 @@
 A single-page MFA (TOTP) "vault" server. You add authenticator secrets with no
 authentication at all; a master password gates only the *un-hide* and *delete*
 actions. When un-hidden it shows every stored secret plus its live 6-digit code,
-each with a copy-to-clipboard button. The UI is aggressively red and repeats
-**NOT FOR PRODUCTION USE** four times so nobody wires it into anything real.
+each with a copy-to-clipboard button. A red **NOT FOR PRODUCTION USE** banner sits
+at the top; the rest of the page is plain grey so it's actually usable.
 
 ## What it does
 
@@ -38,16 +38,21 @@ make run
 
 Then open <http://127.0.0.1:8000/> (or `/mfa`).
 
-### Configuration (environment variables)
+### Configuration
 
-| Variable       | Default          | Meaning                              |
-| -------------- | ---------------- | ------------------------------------ |
-| `MFA_PASSWORD` | `changeme`       | master password for un-hide / delete |
-| `MFA_HOST`     | `127.0.0.1`      | bind address                         |
-| `MFA_PORT`     | `8000`           | bind port                            |
-| `MFA_DB`       | `./mfa_vault.db` | SQLite database path                 |
+Each setting takes a **command-line flag or an environment variable** — the flag
+wins when both are given, otherwise the env var, otherwise the default.
+
+| Flag         | Env var        | Default          | Meaning                                          |
+| ------------ | -------------- | ---------------- | ------------------------------------------------ |
+| `--password` | `MFA_PASSWORD` | `changeme`       | master password (un-hide/delete/export/import)   |
+| `--host`     | `MFA_HOST`     | `127.0.0.1`      | bind address                                     |
+| `--port`     | `MFA_PORT`     | `8000`           | bind port                                        |
+| `--db`       | `MFA_DB`       | `./mfa_vault.db` | SQLite database path                             |
 
 ```bash
+# these two are equivalent:
+uv run python fake_mfa_server.py --password hunter2 --port 9000
 MFA_PASSWORD='hunter2' MFA_PORT=9000 make run
 ```
 

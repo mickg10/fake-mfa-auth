@@ -16,12 +16,16 @@ about, and do not deploy it as real infrastructure.
 
 Stdlib only. No runtime dependencies. Served on both "/" and "/mfa".
 
-    MFA_PASSWORD   master password for un-hide / delete   (default: "changeme")
-    MFA_HOST       bind address                           (default: 127.0.0.1)
-    MFA_PORT       bind port                              (default: 8000)
-    MFA_DB         sqlite file path                       (default: ./mfa_vault.db)
+Configuration comes from command-line flags, falling back to environment
+variables, falling back to defaults (flag > env > default):
+
+    --password / MFA_PASSWORD   master password (un-hide/delete/export/import)  default: "changeme"
+    --host     / MFA_HOST       bind address                                    default: 127.0.0.1
+    --port     / MFA_PORT       bind port                                       default: 8000
+    --db       / MFA_DB         sqlite file path                                default: ./mfa_vault.db
 """
 
+import argparse
 import base64
 import hashlib
 import hmac
@@ -263,75 +267,84 @@ PAGE = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>fake-mfa-auth -- NOT FOR PRODUCTION USE</title>
 <style>
-  :root { --red: #ff1a1a; --dark: #3d0000; --darker: #240000; }
+  :root {
+    --banner-red: #d32020;
+    --ink: #24282c; --muted: #5c6670; --line: #dfe3e6;
+    --slate: #59636f; --slate-dark: #444d57;
+  }
   * { box-sizing: border-box; }
   body {
-    margin: 0; padding: 0 0 60px;
+    margin: 0; padding: 0 0 48px;
     font-family: -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
-    color: #ffdede;
-    background: repeating-linear-gradient(135deg, var(--darker), var(--darker) 40px, var(--dark) 40px, var(--dark) 80px);
+    color: var(--ink);
+    background: #eef0f2;
     min-height: 100vh;
   }
+  /* Only banner kept: the red one at the very top. */
   .banner {
-    background: var(--red);
+    background: var(--banner-red);
     color: #fff;
     text-align: center;
     font-weight: 900;
     letter-spacing: 2px;
     text-transform: uppercase;
-    font-size: clamp(22px, 6vw, 58px);
+    font-size: clamp(20px, 5vw, 52px);
     line-height: 1.05;
-    padding: 18px 10px;
-    text-shadow: 3px 3px 0 #700, -1px -1px 0 #700;
-    border-top: 6px solid #fff;
-    border-bottom: 6px solid #fff;
-    animation: pulse 1.1s ease-in-out infinite;
+    padding: 16px 10px;
+    text-shadow: 2px 2px 0 rgba(0,0,0,0.25);
+    border-bottom: 4px solid #fff;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+    animation: pulse 1.4s ease-in-out infinite;
   }
-  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .55; } }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .72; } }
   main { max-width: 960px; margin: 0 auto; padding: 24px 18px; }
-  h1 { color: var(--red); font-size: 34px; margin: 24px 0 4px; text-shadow: 2px 2px 0 #000; }
-  .sub { color: #ff9a9a; margin: 0 0 24px; font-style: italic; }
+  h1 { color: var(--ink); font-size: 32px; margin: 20px 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 24px; font-style: italic; }
   .card {
-    background: rgba(0,0,0,0.45);
-    border: 3px solid var(--red);
+    background: #ffffff;
+    border: 1px solid var(--line);
     border-radius: 10px;
     padding: 18px;
     margin: 18px 0;
-    box-shadow: 0 0 22px rgba(255,26,26,0.4);
+    box-shadow: 0 1px 3px rgba(0,0,0,0.08);
   }
-  .card h2 { margin: 0 0 12px; color: #ff6b6b; font-size: 20px; }
-  label { display: block; font-size: 13px; color: #ffb3b3; margin: 8px 0 3px; text-transform: uppercase; letter-spacing: 1px; }
+  .card h2 { margin: 0 0 12px; color: var(--ink); font-size: 20px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 3px; text-transform: uppercase; letter-spacing: 1px; }
   input {
     width: 100%; padding: 10px; font-size: 15px;
-    background: #1a0000; color: #ffecec;
-    border: 2px solid var(--red); border-radius: 6px;
+    background: #fff; color: var(--ink);
+    border: 1px solid #c4c9ce; border-radius: 6px;
   }
+  input:focus { outline: none; border-color: var(--slate); box-shadow: 0 0 0 2px rgba(89,99,111,0.2); }
   .row { display: flex; gap: 12px; flex-wrap: wrap; }
   .row > div { flex: 1 1 200px; }
   button {
     cursor: pointer; font-weight: 700;
-    background: var(--red); color: #fff;
+    background: var(--slate); color: #fff;
     border: none; border-radius: 6px;
-    padding: 10px 18px; font-size: 15px;
+    padding: 10px 16px; font-size: 14px;
     text-transform: uppercase; letter-spacing: 1px;
   }
-  button:hover { background: #ff4d4d; }
-  button.ghost { background: transparent; border: 2px solid var(--red); color: var(--red); }
-  button.copy { padding: 4px 8px; font-size: 13px; margin-left: 8px; }
-  button.del { background: #8b0000; padding: 6px 12px; font-size: 13px; }
-  .controls { display: flex; gap: 12px; align-items: center; margin: 14px 0; flex-wrap: wrap; }
+  button:hover { background: var(--slate-dark); }
+  button.ghost { background: transparent; border: 1px solid #b7bec5; color: var(--muted); }
+  button.ghost:hover { background: #e9ecef; color: var(--ink); }
+  button.copy { padding: 4px 8px; font-size: 13px; margin-left: 8px; background: #eef0f2; color: var(--muted); }
+  button.copy:hover { background: #dfe3e6; color: var(--ink); }
+  button.del { background: #b04a4a; padding: 6px 12px; font-size: 13px; }
+  button.del:hover { background: #97403f; }
+  .controls { display: flex; gap: 10px; align-items: center; margin: 14px 0; flex-wrap: wrap; }
   table { width: 100%; border-collapse: collapse; margin-top: 8px; }
-  th, td { text-align: left; padding: 10px; border-bottom: 1px solid #6b0000; vertical-align: middle; }
-  th { color: #ff6b6b; text-transform: uppercase; font-size: 12px; letter-spacing: 1px; }
+  th, td { text-align: left; padding: 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { color: var(--muted); text-transform: uppercase; font-size: 12px; letter-spacing: 1px; }
   .mono { font-family: SFMono-Regular, Consolas, Menlo, monospace; }
-  .digits { font-size: 22px; font-weight: 800; letter-spacing: 3px; color: #fff; }
-  .empty { text-align: center; color: #ff9a9a; font-style: italic; }
+  .digits { font-size: 22px; font-weight: 800; letter-spacing: 3px; color: var(--ink); }
+  .empty { text-align: center; color: var(--muted); font-style: italic; }
   #countdown-wrap { margin: 6px 0 0; }
-  #countdown-text { font-size: 12px; color: #ff9a9a; }
-  #countbar { height: 6px; background: #6b0000; border-radius: 3px; overflow: hidden; margin-top: 3px; }
-  #countdown { height: 100%; background: var(--red); width: 100%; transition: width 1s linear; }
-  .warn-inline { color: var(--red); font-weight: 800; }
-  footer { text-align: center; color: #ff6b6b; margin-top: 30px; font-size: 13px; }
+  #countdown-text { font-size: 12px; color: var(--muted); }
+  #countbar { height: 6px; width: 160px; background: #dfe3e6; border-radius: 3px; overflow: hidden; margin-top: 3px; }
+  #countdown { height: 100%; background: var(--slate); width: 100%; transition: width 1s linear; }
+  .warn-inline { color: var(--banner-red); font-weight: 700; }
+  footer { text-align: center; color: var(--muted); margin-top: 30px; font-size: 13px; }
 </style>
 </head>
 <body>
@@ -361,8 +374,6 @@ PAGE = r"""<!doctype html>
     </form>
   </div>
 
-  <div class="banner">Not For Production Use</div>
-
   <div class="card">
     <h2>&#128273; Stored keys</h2>
     <div class="controls">
@@ -384,15 +395,11 @@ PAGE = r"""<!doctype html>
     </table>
   </div>
 
-  <div class="banner">Not For Production Use</div>
-
   <footer>
     Local test harness. Everything is in <span class="mono">mfa_vault.db</span> in cleartext.
     Master password gates the reveal, delete, export and import actions.
   </footer>
 </main>
-
-<div class="banner">&#9760; Seriously &mdash; Not For Production Use &#9760;</div>
 
 <script>
 const state = { revealed: false, password: null, keys: [] };
@@ -457,8 +464,8 @@ function flash(msg) {
   if (!el) {
     el = document.createElement("div");
     el.id = "flash";
-    el.style.cssText = "position:fixed;bottom:80px;left:50%;transform:translateX(-50%);" +
-      "background:#000;color:#fff;border:2px solid #ff1a1a;padding:10px 18px;border-radius:8px;z-index:99;font-weight:700";
+    el.style.cssText = "position:fixed;bottom:24px;left:50%;transform:translateX(-50%);" +
+      "background:#24282c;color:#fff;padding:10px 18px;border-radius:8px;z-index:99;font-weight:700;box-shadow:0 2px 10px rgba(0,0,0,.25)";
     document.body.appendChild(el);
   }
   el.textContent = msg; el.style.display = "block";
@@ -651,6 +658,25 @@ loadKeys();
 # main
 # --------------------------------------------------------------------------- #
 def main():
+    # Command-line flags override the env-var defaults resolved at import time.
+    global HOST, PORT, PASSWORD, DB_PATH
+    parser = argparse.ArgumentParser(
+        description="fake-mfa-auth -- MFA test harness. NOT FOR PRODUCTION USE.")
+    parser.add_argument("-P", "--password",
+                        help="master password (overrides MFA_PASSWORD; default 'changeme')")
+    parser.add_argument("--host", help="bind address (overrides MFA_HOST)")
+    parser.add_argument("--port", type=int, help="bind port (overrides MFA_PORT)")
+    parser.add_argument("--db", help="sqlite file path (overrides MFA_DB)")
+    args = parser.parse_args()
+    if args.password is not None:
+        PASSWORD = args.password
+    if args.host is not None:
+        HOST = args.host
+    if args.port is not None:
+        PORT = args.port
+    if args.db is not None:
+        DB_PATH = args.db
+
     init_db()
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
     print("=" * 68)
@@ -659,8 +685,8 @@ def main():
     print("  URL:       http://%s:%d/   (also http://%s:%d/mfa)" % (HOST, PORT, HOST, PORT))
     print("  Database:  %s" % DB_PATH)
     print("  Password:  %s" %
-          ("(default 'changeme' -- set MFA_PASSWORD to change)"
-           if PASSWORD == "changeme" else "(from MFA_PASSWORD)"))
+          ("'changeme' (default -- override with --password or MFA_PASSWORD)"
+           if PASSWORD == "changeme" else "(set via --password or MFA_PASSWORD)"))
     print("=" * 68)
     try:
         httpd.serve_forever()

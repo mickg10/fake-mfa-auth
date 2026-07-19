@@ -1,7 +1,12 @@
 """Tests for fake-mfa-auth. Run with `make test` (i.e. `uv run pytest`)."""
 
 import json
+import os
+import socket
+import subprocess
+import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -54,13 +59,10 @@ def test_check_password(monkeypatch):
     assert not srv.check_password(None)
 
 
-def test_page_shows_warning_four_times():
-    # The "not for production" warning must appear at least four times.
-    assert PAGE_WARNINGS() >= 4
-
-
-def PAGE_WARNINGS():
-    return srv.PAGE.lower().count("not for production use")
+def test_page_has_single_top_warning_banner():
+    # Only the top red banner remains; the warning still appears (title + banner).
+    assert srv.PAGE.count('class="banner"') == 1
+    assert srv.PAGE.lower().count("not for production use") >= 2
 
 
 # --------------------------------------------------------------------------- #
@@ -102,7 +104,7 @@ def test_page_served_on_root_and_mfa(base_url):
     for path in ("/", "/mfa"):
         status, body = _request(base_url + path)
         assert status == 200
-        assert body.lower().count("not for production use") >= 4
+        assert body.lower().count("not for production use") >= 2
 
 
 def test_add_list_reveal_delete_flow(base_url):
@@ -189,3 +191,47 @@ def test_import_rejects_invalid_without_touching_db(base_url):
     # the pre-existing key must be untouched (all-or-nothing import)
     status, listing = _json_request(base_url + "/api/keys")
     assert [k["label"] for k in listing["keys"]] == ["keep-me"]
+
+
+# --------------------------------------------------------------------------- #
+# command-line configuration (spawns the real script)
+# --------------------------------------------------------------------------- #
+def _free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def _wait_until_up(base, timeout=10):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(base + "/", timeout=1) as r:
+                if r.status == 200:
+                    return
+        except Exception:
+            time.sleep(0.1)
+    raise RuntimeError("server did not come up")
+
+
+def test_password_from_command_line(tmp_path):
+    # --password must win even when MFA_PASSWORD is not set in the environment.
+    port = _free_port()
+    env = dict(os.environ)
+    env.pop("MFA_PASSWORD", None)
+    script = os.path.join(os.path.dirname(__file__), "fake_mfa_server.py")
+    proc = subprocess.Popen(
+        [sys.executable, script, "--password", "cli-pw",
+         "--host", "127.0.0.1", "--port", str(port), "--db", str(tmp_path / "cli.db")],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        base = "http://127.0.0.1:%d" % port
+        _wait_until_up(base)
+        assert _json_request(base + "/api/reveal", {"password": "cli-pw"})[0] == 200
+        assert _json_request(base + "/api/reveal", {"password": "changeme"})[0] == 401
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
