@@ -234,4 +234,72 @@ def test_password_from_command_line(tmp_path):
         assert _json_request(base + "/api/reveal", {"password": "changeme"})[0] == 401
     finally:
         proc.terminate()
+
+
+# --------------------------------------------------------------------------- #
+# rebasable mount (base path)
+# --------------------------------------------------------------------------- #
+def test_normalize_base():
+    assert srv._norm_base("") == ""
+    assert srv._norm_base(None) == ""
+    assert srv._norm_base("/mfa") == "/mfa"
+    assert srv._norm_base("mfa/") == "/mfa"
+    assert srv._norm_base("/mfa/") == "/mfa"
+
+
+@pytest.fixture
+def base_url_mfa(tmp_path, monkeypatch):
+    monkeypatch.setattr(srv, "DB_PATH", str(tmp_path / "test.db"))
+    monkeypatch.setattr(srv, "PASSWORD", "s3cret")
+    monkeypatch.setattr(srv, "BASE_PATH", "/mfa")
+    srv.init_db()
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield "http://127.0.0.1:%d" % port
+    finally:
+        httpd.shutdown()
+
+
+def test_rebased_page_injects_base_and_serves_api_under_prefix(base_url_mfa):
+    # page served at the prefix, with the mount injected for the frontend to prepend
+    status, body = _request(base_url_mfa + "/mfa")
+    assert status == 200
+    assert 'const BASE = "/mfa"' in body
+    assert body.lower().count("not for production use") >= 2
+    # full add -> list -> reveal flow, all under /mfa/api/*
+    status, data = _json_request(base_url_mfa + "/mfa/api/keys",
+                                 {"label": "GH", "secret": RFC_SECRET_B32})
+    assert status == 200 and data["ok"]
+    status, data = _json_request(base_url_mfa + "/mfa/api/keys")
+    assert len(data["keys"]) == 1
+    status, data = _json_request(base_url_mfa + "/mfa/api/reveal", {"password": "s3cret"})
+    assert status == 200 and data["keys"][0]["secret"] == RFC_SECRET_B32
+
+
+def test_base_path_from_command_line(tmp_path):
+    port = _free_port()
+    env = dict(os.environ)
+    env.pop("MFA_BASE_PATH", None)
+    script = os.path.join(os.path.dirname(__file__), "fake_mfa_server.py")
+    proc = subprocess.Popen(
+        [sys.executable, script, "--password", "cli-pw", "--base-path", "/mfa",
+         "--host", "127.0.0.1", "--port", str(port), "--db", str(tmp_path / "b.db")],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        base = "http://127.0.0.1:%d" % port
+        # readiness probe on the prefixed page
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                if urllib.request.urlopen(base + "/mfa", timeout=1).status == 200:
+                    break
+            except Exception:
+                time.sleep(0.1)
+        assert _json_request(base + "/mfa/api/reveal", {"password": "cli-pw"})[0] == 200
+    finally:
+        proc.terminate()
         proc.wait(timeout=5)
