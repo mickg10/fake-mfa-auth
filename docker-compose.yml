@@ -10,6 +10,8 @@ services:
       MFA_PORT: "8000"
       # Override this. The default is intentionally terrible.
       MFA_PASSWORD: "${MFA_PASSWORD:-changeme}"
+      # Mount prefix so it can be reverse-proxied under a sub-path (e.g. /mfa). "" = root.
+      MFA_BASE_PATH: "${MFA_BASE_PATH:-}"
       # DB uses the code default: /var/lib/mfa_vault.db (persisted by the volume below).
     volumes:
       - mfa-data:/var/lib

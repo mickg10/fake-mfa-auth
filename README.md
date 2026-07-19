@@ -49,6 +49,7 @@ wins when both are given, otherwise the env var, otherwise the default.
 | `--host`     | `MFA_HOST`     | `127.0.0.1`      | bind address                                     |
 | `--port`     | `MFA_PORT`     | `8000`           | bind port                                        |
 | `--db`       | `MFA_DB`       | `/var/lib/mfa_vault.db` | SQLite database path                      |
+| `--base-path`| `MFA_BASE_PATH`| `` (root)        | mount prefix (e.g. `/mfa`) so it can be reverse-proxied under a sub-path; the UI serves its page and API under this prefix |
 
 The default DB path (`/var/lib/mfa_vault.db`) needs write access, so it suits a
 root/service or Docker run. For local dev, `make run` overrides it to

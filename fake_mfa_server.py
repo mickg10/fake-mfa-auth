@@ -42,6 +42,17 @@ HOST = os.environ.get("MFA_HOST", "127.0.0.1")
 PORT = int(os.environ.get("MFA_PORT", "8000"))
 
 
+def _norm_base(b):
+    """Normalize a mount prefix: '' | '/mfa' (leading slash, no trailing)."""
+    b = (b or "").strip().rstrip("/")
+    if b and not b.startswith("/"):
+        b = "/" + b
+    return b
+
+
+BASE_PATH = _norm_base(os.environ.get("MFA_BASE_PATH", ""))
+
+
 # --------------------------------------------------------------------------- #
 # database
 # --------------------------------------------------------------------------- #
@@ -133,13 +144,16 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def _path(self):
-        return self.path.split("?", 1)[0]
+        p = self.path.split("?", 1)[0]
+        if BASE_PATH and (p == BASE_PATH or p.startswith(BASE_PATH + "/")):
+            p = p[len(BASE_PATH):] or "/"
+        return p
 
     # -- routes ----------------------------------------------------------- #
     def do_GET(self):
         path = self._path()
         if path in ("/", "/mfa", "/mfa/"):
-            return self._html(PAGE)
+            return self._html(PAGE.replace("__MFA_BASE__", BASE_PATH))
         if path == "/api/keys":
             with db() as conn:
                 rows = conn.execute(
@@ -405,11 +419,12 @@ PAGE = r"""<!doctype html>
 
 <script>
 const state = { revealed: false, password: null, keys: [] };
+const BASE = "__MFA_BASE__";   // mount prefix injected by the server (e.g. "" or "/mfa")
 
 async function api(method, path, body) {
   const opts = { method, headers: {} };
   if (body) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
-  const res = await fetch(path, opts);
+  const res = await fetch(BASE + path, opts);
   let data = null;
   try { data = await res.json(); } catch (e) {}
   if (!res.ok) throw new Error((data && data.error) || ("HTTP " + res.status));
@@ -661,7 +676,7 @@ loadKeys();
 # --------------------------------------------------------------------------- #
 def main():
     # Command-line flags override the env-var defaults resolved at import time.
-    global HOST, PORT, PASSWORD, DB_PATH
+    global HOST, PORT, PASSWORD, DB_PATH, BASE_PATH
     parser = argparse.ArgumentParser(
         description="fake-mfa-auth -- MFA test harness. NOT FOR PRODUCTION USE.")
     parser.add_argument("-P", "--password",
@@ -669,6 +684,8 @@ def main():
     parser.add_argument("--host", help="bind address (overrides MFA_HOST)")
     parser.add_argument("--port", type=int, help="bind port (overrides MFA_PORT)")
     parser.add_argument("--db", help="sqlite file path (overrides MFA_DB)")
+    parser.add_argument("--base-path",
+                        help="mount prefix, e.g. /mfa (overrides MFA_BASE_PATH; default '')")
     args = parser.parse_args()
     if args.password is not None:
         PASSWORD = args.password
@@ -678,6 +695,8 @@ def main():
         PORT = args.port
     if args.db is not None:
         DB_PATH = args.db
+    if args.base_path is not None:
+        BASE_PATH = _norm_base(args.base_path)
 
     try:
         init_db()
@@ -690,7 +709,7 @@ def main():
     print("=" * 68)
     print("  fake-mfa-auth  ---  NOT FOR PRODUCTION USE")
     print("=" * 68)
-    print("  URL:       http://%s:%d/   (also http://%s:%d/mfa)" % (HOST, PORT, HOST, PORT))
+    print("  URL:       http://%s:%d%s/   (mount: %s)" % (HOST, PORT, BASE_PATH, BASE_PATH or "root"))
     print("  Database:  %s" % DB_PATH)
     print("  Password:  %s" %
           ("'changeme' (default -- override with --password or MFA_PASSWORD)"
