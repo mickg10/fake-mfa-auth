@@ -1,0 +1,145 @@
+"""Tests for fake-mfa-auth. Run with `make test` (i.e. `uv run pytest`)."""
+
+import json
+import threading
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+
+import pytest
+
+import fake_mfa_server as srv
+
+# RFC 6238 appendix B test vector (SHA-1): ASCII secret "12345678901234567890".
+RFC_SECRET_B32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+
+
+# --------------------------------------------------------------------------- #
+# pure-function unit tests
+# --------------------------------------------------------------------------- #
+def test_normalize_secret_pads_and_uppercases():
+    assert srv.normalize_secret("jbswy3dp ehpk3pxp") == "JBSWY3DPEHPK3PXP"
+    # 16 chars is already a multiple of 8, so no padding is added.
+    assert srv.normalize_secret("jbswy3dpehpk3pxp") == "JBSWY3DPEHPK3PXP"
+    # 15 chars -> padded up to 16 with a single '='.
+    assert srv.normalize_secret("JBSWY3DPEHPK3PX").endswith("=")
+
+
+def test_is_valid_secret():
+    assert srv.is_valid_secret("JBSWY3DPEHPK3PXP")
+    assert srv.is_valid_secret("jbswy3dp ehpk3pxp")
+    assert not srv.is_valid_secret("")
+    assert not srv.is_valid_secret("   ")
+    assert not srv.is_valid_secret("not-base32-!@#$")
+
+
+def test_totp_matches_rfc6238_vector(monkeypatch):
+    # RFC 6238: at T=59s the SHA-1 TOTP is 94287082; the low 6 digits are 287082.
+    monkeypatch.setattr(srv.time, "time", lambda: 59)
+    assert srv.totp_now(RFC_SECRET_B32) == "287082"
+
+
+def test_totp_changes_across_time_steps(monkeypatch):
+    monkeypatch.setattr(srv.time, "time", lambda: 0)
+    first = srv.totp_now(RFC_SECRET_B32)
+    monkeypatch.setattr(srv.time, "time", lambda: 30)
+    second = srv.totp_now(RFC_SECRET_B32)
+    assert first != second
+
+
+def test_check_password(monkeypatch):
+    monkeypatch.setattr(srv, "PASSWORD", "s3cret")
+    assert srv.check_password("s3cret")
+    assert not srv.check_password("nope")
+    assert not srv.check_password(None)
+
+
+def test_page_shows_warning_four_times():
+    # The "not for production" warning must appear at least four times.
+    assert PAGE_WARNINGS() >= 4
+
+
+def PAGE_WARNINGS():
+    return srv.PAGE.lower().count("not for production use")
+
+
+# --------------------------------------------------------------------------- #
+# HTTP integration tests
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def base_url(tmp_path, monkeypatch):
+    monkeypatch.setattr(srv, "DB_PATH", str(tmp_path / "test.db"))
+    monkeypatch.setattr(srv, "PASSWORD", "s3cret")
+    srv.init_db()
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield "http://127.0.0.1:%d" % port
+    finally:
+        httpd.shutdown()
+
+
+def _request(url, obj=None, method=None):
+    data = json.dumps(obj).encode() if obj is not None else None
+    headers = {"Content-Type": "application/json"} if data else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req) as resp:
+            body = resp.read().decode()
+            return resp.status, body
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode()
+
+
+def _json_request(url, obj=None, method=None):
+    status, body = _request(url, obj, method)
+    return status, json.loads(body)
+
+
+def test_page_served_on_root_and_mfa(base_url):
+    for path in ("/", "/mfa"):
+        status, body = _request(base_url + path)
+        assert status == 200
+        assert body.lower().count("not for production use") >= 4
+
+
+def test_add_list_reveal_delete_flow(base_url):
+    # add (no auth)
+    status, data = _json_request(base_url + "/api/keys",
+                                 {"label": "GitHub", "secret": RFC_SECRET_B32})
+    assert status == 200 and data["ok"]
+
+    # list is masked: no secret leaks without the password
+    status, data = _json_request(base_url + "/api/keys")
+    assert status == 200
+    assert len(data["keys"]) == 1
+    assert "secret" not in data["keys"][0]
+    key_id = data["keys"][0]["id"]
+
+    # reveal with the wrong password -> 401
+    status, data = _json_request(base_url + "/api/reveal", {"password": "wrong"})
+    assert status == 401
+
+    # reveal with the right password -> secret + 6-digit code
+    status, data = _json_request(base_url + "/api/reveal", {"password": "s3cret"})
+    assert status == 200
+    assert data["keys"][0]["secret"] == RFC_SECRET_B32
+    assert len(data["keys"][0]["code"]) == 6
+
+    # delete needs the password too
+    status, _ = _json_request(base_url + "/api/keys/%d/delete" % key_id, {"password": "wrong"})
+    assert status == 401
+    status, data = _json_request(base_url + "/api/keys/%d/delete" % key_id, {"password": "s3cret"})
+    assert status == 200 and data["ok"]
+
+    status, data = _json_request(base_url + "/api/keys")
+    assert data["keys"] == []
+
+
+def test_add_rejects_missing_and_invalid(base_url):
+    status, _ = _json_request(base_url + "/api/keys", {"label": "x", "secret": ""})
+    assert status == 400
+    status, _ = _json_request(base_url + "/api/keys", {"label": "x", "secret": "not base32 !!"})
+    assert status == 400

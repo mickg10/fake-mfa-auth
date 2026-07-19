@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""
+fake-mfa-auth --- a test harness for MFA-protected flows. NOT FOR PRODUCTION USE.
+
+A single-page TOTP (MFA) key vault that stores multiple authenticator secrets in
+a local SQLite database and, when given the master password, un-hides ALL of
+them at once (secret + live 6-digit code) with copy-to-clipboard buttons. The
+point is to have valid second-factor codes on tap while testing or automating
+against systems that require MFA.
+
+To make that convenient it makes tradeoffs you would never make for real
+accounts: seeds live in plaintext and one password reveals every one of them.
+That is fine for throwaway test seeds and is why it is called "fake" and marked
+NOT FOR PRODUCTION --- use it with test seeds, never with credentials you care
+about, and do not deploy it as real infrastructure.
+
+Stdlib only. No runtime dependencies. Served on both "/" and "/mfa".
+
+    MFA_PASSWORD   master password for un-hide / delete   (default: "changeme")
+    MFA_HOST       bind address                           (default: 127.0.0.1)
+    MFA_PORT       bind port                              (default: 8000)
+    MFA_DB         sqlite file path                       (default: ./mfa_vault.db)
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import sqlite3
+import struct
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.environ.get("MFA_DB", os.path.join(HERE, "mfa_vault.db"))
+PASSWORD = os.environ.get("MFA_PASSWORD", "changeme")
+HOST = os.environ.get("MFA_HOST", "127.0.0.1")
+PORT = int(os.environ.get("MFA_PORT", "8000"))
+
+
+# --------------------------------------------------------------------------- #
+# database
+# --------------------------------------------------------------------------- #
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with db() as conn:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS keys(
+                   id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                   label      TEXT NOT NULL,
+                   secret     TEXT NOT NULL,
+                   created_at TEXT NOT NULL
+               )"""
+        )
+
+
+# --------------------------------------------------------------------------- #
+# TOTP (RFC 6238) --- also computed client-side; kept here as a fallback
+# --------------------------------------------------------------------------- #
+def normalize_secret(raw):
+    s = raw.strip().replace(" ", "").replace("-", "").upper().rstrip("=")
+    return s + "=" * ((-len(s)) % 8)
+
+
+def is_valid_secret(raw):
+    if not raw or not raw.strip():
+        return False
+    try:
+        base64.b32decode(normalize_secret(raw), casefold=True)
+        return True
+    except Exception:
+        return False
+
+
+def totp_now(secret, step=30, digits=6):
+    key = base64.b32decode(normalize_secret(secret), casefold=True)
+    counter = int(time.time() // step)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    off = digest[-1] & 0x0F
+    code = (struct.unpack(">I", digest[off:off + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return str(code).zfill(digits)
+
+
+def check_password(pw):
+    return hmac.compare_digest(str(pw or ""), PASSWORD)
+
+
+# --------------------------------------------------------------------------- #
+# HTTP handler
+# --------------------------------------------------------------------------- #
+class Handler(BaseHTTPRequestHandler):
+    server_version = "FakeMFAAuth/0.0"
+
+    def log_message(self, fmt, *args):
+        print("  %s - %s" % (self.address_string(), fmt % args))
+
+    # -- helpers ---------------------------------------------------------- #
+    def _json(self, obj, status=200):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _html(self, text):
+        body = text.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if not length:
+            return {}
+        try:
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            return {}
+
+    def _path(self):
+        return self.path.split("?", 1)[0]
+
+    # -- routes ----------------------------------------------------------- #
+    def do_GET(self):
+        path = self._path()
+        if path in ("/", "/mfa", "/mfa/"):
+            return self._html(PAGE)
+        if path == "/api/keys":
+            with db() as conn:
+                rows = conn.execute(
+                    "SELECT id, label, created_at FROM keys ORDER BY label COLLATE NOCASE"
+                ).fetchall()
+            return self._json({"keys": [dict(r) for r in rows]})
+        return self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        path = self._path()
+        if path == "/api/keys":
+            return self._add_key()
+        if path == "/api/reveal":
+            return self._reveal()
+        if path.startswith("/api/keys/") and path.endswith("/delete"):
+            return self._delete_key(path)
+        return self._json({"error": "not found"}, 404)
+
+    # -- handlers --------------------------------------------------------- #
+    def _add_key(self):
+        data = self._read_json()
+        label = str(data.get("label", "")).strip()
+        secret = str(data.get("secret", "")).strip()
+        if not label or not secret:
+            return self._json({"error": "label and secret are both required"}, 400)
+        if not is_valid_secret(secret):
+            return self._json({"error": "secret is not valid base32"}, 400)
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO keys(label, secret, created_at) VALUES(?,?,?)",
+                (label, normalize_secret(secret),
+                 time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())),
+            )
+        return self._json({"ok": True})
+
+    def _reveal(self):
+        data = self._read_json()
+        if not check_password(data.get("password")):
+            return self._json({"error": "wrong password"}, 401)
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT id, label, secret, created_at FROM keys ORDER BY label COLLATE NOCASE"
+            ).fetchall()
+        keys = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item["code"] = totp_now(r["secret"])
+            except Exception:
+                item["code"] = "ERROR"
+            keys.append(item)
+        return self._json({
+            "keys": keys,
+            "seconds_remaining": 30 - int(time.time()) % 30,
+        })
+
+    def _delete_key(self, path):
+        data = self._read_json()
+        if not check_password(data.get("password")):
+            return self._json({"error": "wrong password"}, 401)
+        try:
+            key_id = int(path.split("/")[3])
+        except (ValueError, IndexError):
+            return self._json({"error": "bad id"}, 400)
+        with db() as conn:
+            conn.execute("DELETE FROM keys WHERE id=?", (key_id,))
+        return self._json({"ok": True})
+
+
+# --------------------------------------------------------------------------- #
+# the one and only page
+# --------------------------------------------------------------------------- #
+PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fake-mfa-auth -- NOT FOR PRODUCTION USE</title>
+<style>
+  :root { --red: #ff1a1a; --dark: #3d0000; --darker: #240000; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 0 0 60px;
+    font-family: -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+    color: #ffdede;
+    background: repeating-linear-gradient(135deg, var(--darker), var(--darker) 40px, var(--dark) 40px, var(--dark) 80px);
+    min-height: 100vh;
+  }
+  .banner {
+    background: var(--red);
+    color: #fff;
+    text-align: center;
+    font-weight: 900;
+    letter-spacing: 2px;
+    text-transform: uppercase;
+    font-size: clamp(22px, 6vw, 58px);
+    line-height: 1.05;
+    padding: 18px 10px;
+    text-shadow: 3px 3px 0 #700, -1px -1px 0 #700;
+    border-top: 6px solid #fff;
+    border-bottom: 6px solid #fff;
+    animation: pulse 1.1s ease-in-out infinite;
+  }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .55; } }
+  main { max-width: 960px; margin: 0 auto; padding: 24px 18px; }
+  h1 { color: var(--red); font-size: 34px; margin: 24px 0 4px; text-shadow: 2px 2px 0 #000; }
+  .sub { color: #ff9a9a; margin: 0 0 24px; font-style: italic; }
+  .card {
+    background: rgba(0,0,0,0.45);
+    border: 3px solid var(--red);
+    border-radius: 10px;
+    padding: 18px;
+    margin: 18px 0;
+    box-shadow: 0 0 22px rgba(255,26,26,0.4);
+  }
+  .card h2 { margin: 0 0 12px; color: #ff6b6b; font-size: 20px; }
+  label { display: block; font-size: 13px; color: #ffb3b3; margin: 8px 0 3px; text-transform: uppercase; letter-spacing: 1px; }
+  input {
+    width: 100%; padding: 10px; font-size: 15px;
+    background: #1a0000; color: #ffecec;
+    border: 2px solid var(--red); border-radius: 6px;
+  }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; }
+  .row > div { flex: 1 1 200px; }
+  button {
+    cursor: pointer; font-weight: 700;
+    background: var(--red); color: #fff;
+    border: none; border-radius: 6px;
+    padding: 10px 18px; font-size: 15px;
+    text-transform: uppercase; letter-spacing: 1px;
+  }
+  button:hover { background: #ff4d4d; }
+  button.ghost { background: transparent; border: 2px solid var(--red); color: var(--red); }
+  button.copy { padding: 4px 8px; font-size: 13px; margin-left: 8px; }
+  button.del { background: #8b0000; padding: 6px 12px; font-size: 13px; }
+  .controls { display: flex; gap: 12px; align-items: center; margin: 14px 0; flex-wrap: wrap; }
+  table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+  th, td { text-align: left; padding: 10px; border-bottom: 1px solid #6b0000; vertical-align: middle; }
+  th { color: #ff6b6b; text-transform: uppercase; font-size: 12px; letter-spacing: 1px; }
+  .mono { font-family: SFMono-Regular, Consolas, Menlo, monospace; }
+  .digits { font-size: 22px; font-weight: 800; letter-spacing: 3px; color: #fff; }
+  .empty { text-align: center; color: #ff9a9a; font-style: italic; }
+  #countdown-wrap { margin: 6px 0 0; }
+  #countdown-text { font-size: 12px; color: #ff9a9a; }
+  #countbar { height: 6px; background: #6b0000; border-radius: 3px; overflow: hidden; margin-top: 3px; }
+  #countdown { height: 100%; background: var(--red); width: 100%; transition: width 1s linear; }
+  .warn-inline { color: var(--red); font-weight: 800; }
+  footer { text-align: center; color: #ff6b6b; margin-top: 30px; font-size: 13px; }
+</style>
+</head>
+<body>
+
+<div class="banner">&#9888; Not For Production Use &#9888;</div>
+
+<main>
+  <h1>&#128275; fake-mfa-auth</h1>
+  <p class="sub">A test harness for MFA-protected flows: it stores known TOTP seeds in plaintext SQLite
+     and reveals every one at once behind a single password, so you have valid second-factor
+     codes on tap while testing. Test seeds only &mdash; never real accounts.</p>
+
+  <div class="card">
+    <h2>&#10133; Add a new key <span class="warn-inline">(no auth required &mdash; yes, really)</span></h2>
+    <form id="add-form" onsubmit="addKey(event)">
+      <div class="row">
+        <div>
+          <label for="label">Label</label>
+          <input id="label" placeholder="e.g. GitHub, AWS root, that one bank" autocomplete="off">
+        </div>
+        <div>
+          <label for="secret">TOTP secret (base32)</label>
+          <input id="secret" placeholder="JBSWY3DPEHPK3PXP" autocomplete="off" spellcheck="false">
+        </div>
+      </div>
+      <div style="margin-top:12px"><button type="submit">Add key</button></div>
+    </form>
+  </div>
+
+  <div class="banner">Not For Production Use</div>
+
+  <div class="card">
+    <h2>&#128273; Stored keys</h2>
+    <div class="controls">
+      <button id="unhide-btn" onclick="reveal()">&#128065; Un-hide (password required)</button>
+      <button id="hide-btn" class="ghost" onclick="hide()" style="display:none">&#128584; Hide again</button>
+      <div id="countdown-wrap" style="display:none">
+        <span id="countdown-text"></span>
+        <div id="countbar"><div id="countdown"></div></div>
+      </div>
+    </div>
+    <table>
+      <thead>
+        <tr><th>Label</th><th>Secret</th><th>Live code</th><th style="text-align:right">Actions</th></tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+
+  <div class="banner">Not For Production Use</div>
+
+  <footer>
+    Local toy. Everything is in <span class="mono">mfa_vault.db</span> in cleartext.
+    Master password gates only the reveal and delete actions.
+  </footer>
+</main>
+
+<div class="banner">&#9760; Seriously &mdash; Not For Production Use &#9760;</div>
+
+<script>
+const state = { revealed: false, password: null, keys: [] };
+
+async function api(method, path, body) {
+  const opts = { method, headers: {} };
+  if (body) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+  const res = await fetch(path, opts);
+  let data = null;
+  try { data = await res.json(); } catch (e) {}
+  if (!res.ok) throw new Error((data && data.error) || ("HTTP " + res.status));
+  return data;
+}
+
+// ---- base32 + TOTP in the browser (RFC 6238, SHA-1, 6 digits, 30s) ----
+function base32decode(s) {
+  s = s.replace(/=+$/, "").replace(/\s+/g, "").toUpperCase();
+  const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  let bits = 0, value = 0;
+  const out = [];
+  for (const c of s) {
+    const idx = alpha.indexOf(c);
+    if (idx < 0) continue;
+    value = (value << 5) | idx; bits += 5;
+    if (bits >= 8) { out.push((value >>> (bits - 8)) & 0xff); bits -= 8; }
+  }
+  return new Uint8Array(out);
+}
+
+async function totp(secret) {
+  try {
+    const key = base32decode(secret);
+    const counter = Math.floor(Date.now() / 1000 / 30);
+    const msg = new ArrayBuffer(8);
+    new DataView(msg).setUint32(4, counter);
+    const ck = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-1" }, false, ["sign"]);
+    const sig = new Uint8Array(await crypto.subtle.sign("HMAC", ck, msg));
+    const off = sig[sig.length - 1] & 0x0f;
+    const bin = ((sig[off] & 0x7f) << 24) | ((sig[off + 1] & 0xff) << 16) |
+                ((sig[off + 2] & 0xff) << 8) | (sig[off + 3] & 0xff);
+    return String(bin % 1000000).padStart(6, "0");
+  } catch (e) { return "ERROR"; }
+}
+
+// ---- clipboard (with fallback for non-secure contexts) ----
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (e) {
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); } catch (e2) {}
+    document.body.removeChild(ta);
+  }
+  flash("Copied to clipboard");
+}
+
+let flashTimer = null;
+function flash(msg) {
+  let el = document.getElementById("flash");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "flash";
+    el.style.cssText = "position:fixed;bottom:80px;left:50%;transform:translateX(-50%);" +
+      "background:#000;color:#fff;border:2px solid #ff1a1a;padding:10px 18px;border-radius:8px;z-index:99;font-weight:700";
+    document.body.appendChild(el);
+  }
+  el.textContent = msg; el.style.display = "block";
+  clearTimeout(flashTimer);
+  flashTimer = setTimeout(() => { el.style.display = "none"; }, 1400);
+}
+
+function copyBtn(getText, title) {
+  const b = document.createElement("button");
+  b.className = "copy"; b.textContent = "📋"; b.title = title;
+  b.onclick = () => copyText(getText());
+  return b;
+}
+
+async function loadKeys() {
+  if (state.revealed && state.password) {
+    try {
+      const data = await api("POST", "/api/reveal", { password: state.password });
+      state.keys = data.keys;
+    } catch (e) {
+      state.revealed = false; state.password = null;
+      state.keys = (await api("GET", "/api/keys")).keys;
+    }
+  } else {
+    state.keys = (await api("GET", "/api/keys")).keys;
+  }
+  render();
+  setButtons();
+}
+
+function setButtons() {
+  document.getElementById("unhide-btn").style.display = state.revealed ? "none" : "";
+  document.getElementById("hide-btn").style.display = state.revealed ? "" : "none";
+  document.getElementById("countdown-wrap").style.display = state.revealed ? "" : "none";
+}
+
+function render() {
+  const tbody = document.getElementById("rows");
+  tbody.innerHTML = "";
+  if (!state.keys.length) {
+    tbody.innerHTML = '<tr><td colspan="4" class="empty">No keys yet. Add one above.</td></tr>';
+    return;
+  }
+  for (const k of state.keys) {
+    const tr = document.createElement("tr");
+
+    const tdLabel = document.createElement("td");
+    tdLabel.textContent = k.label;
+    tr.appendChild(tdLabel);
+
+    const tdSecret = document.createElement("td");
+    tdSecret.className = "mono";
+    if (state.revealed) {
+      const span = document.createElement("span");
+      span.textContent = k.secret;
+      tdSecret.appendChild(span);
+      tdSecret.appendChild(copyBtn(() => k.secret, "copy secret"));
+    } else {
+      tdSecret.textContent = "•".repeat(12);
+    }
+    tr.appendChild(tdSecret);
+
+    const tdCode = document.createElement("td");
+    if (state.revealed) {
+      const digits = document.createElement("span");
+      digits.className = "digits mono";
+      digits.id = "code-" + k.id;
+      digits.textContent = "------";
+      tdCode.appendChild(digits);
+      tdCode.appendChild(copyBtn(() => document.getElementById("code-" + k.id).textContent, "copy code"));
+    } else {
+      tdCode.className = "mono";
+      tdCode.textContent = "•".repeat(6);
+    }
+    tr.appendChild(tdCode);
+
+    const tdActions = document.createElement("td");
+    tdActions.style.textAlign = "right";
+    const del = document.createElement("button");
+    del.className = "del"; del.textContent = "Delete";
+    del.onclick = () => deleteKey(k.id, k.label);
+    tdActions.appendChild(del);
+    tr.appendChild(tdActions);
+
+    tbody.appendChild(tr);
+  }
+}
+
+async function tick() {
+  if (!state.revealed) return;
+  const remaining = 30 - (Math.floor(Date.now() / 1000) % 30);
+  document.getElementById("countdown-text").textContent = "codes refresh in " + remaining + "s";
+  document.getElementById("countdown").style.width = ((remaining / 30) * 100) + "%";
+  for (const k of state.keys) {
+    const el = document.getElementById("code-" + k.id);
+    if (el) el.textContent = await totp(k.secret);
+  }
+}
+setInterval(tick, 1000);
+
+async function reveal() {
+  const pw = prompt("Enter master password to un-hide every secret and live code:");
+  if (pw === null) return;
+  try {
+    const data = await api("POST", "/api/reveal", { password: pw });
+    state.revealed = true; state.password = pw; state.keys = data.keys;
+    render(); setButtons(); tick();
+  } catch (e) { alert("Nope: " + e.message); }
+}
+
+function hide() {
+  state.revealed = false; state.password = null;
+  loadKeys();
+}
+
+async function addKey(ev) {
+  ev.preventDefault();
+  const label = document.getElementById("label").value.trim();
+  const secret = document.getElementById("secret").value.trim();
+  if (!label || !secret) { alert("Label and secret are both required."); return; }
+  try {
+    await api("POST", "/api/keys", { label, secret });
+    document.getElementById("label").value = "";
+    document.getElementById("secret").value = "";
+    await loadKeys();
+    flash("Key added");
+  } catch (e) { alert("Could not add: " + e.message); }
+}
+
+async function deleteKey(id, label) {
+  if (!confirm('Delete "' + label + '"? This cannot be undone.')) return;
+  let pw = state.password;
+  if (!pw) { pw = prompt("Enter master password to delete:"); if (pw === null) return; }
+  try {
+    await api("POST", "/api/keys/" + id + "/delete", { password: pw });
+    await loadKeys();
+    flash("Key deleted");
+  } catch (e) { alert("Could not delete: " + e.message); }
+}
+
+loadKeys();
+</script>
+</body>
+</html>
+"""
+
+
+# --------------------------------------------------------------------------- #
+# main
+# --------------------------------------------------------------------------- #
+def main():
+    init_db()
+    httpd = ThreadingHTTPServer((HOST, PORT), Handler)
+    print("=" * 68)
+    print("  fake-mfa-auth  ---  NOT FOR PRODUCTION USE")
+    print("=" * 68)
+    print("  URL:       http://%s:%d/   (also http://%s:%d/mfa)" % (HOST, PORT, HOST, PORT))
+    print("  Database:  %s" % DB_PATH)
+    print("  Password:  %s" %
+          ("(default 'changeme' -- set MFA_PASSWORD to change)"
+           if PASSWORD == "changeme" else "(from MFA_PASSWORD)"))
+    print("=" * 68)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n  Shutting down.")
+        httpd.shutdown()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,15 @@
+[project]
+name = "fake-mfa-auth"
+version = "0.0.1"
+description = "A deliberately insecure TOTP/MFA vault toy. NOT FOR PRODUCTION USE."
+readme = "README.md"
+requires-python = ">=3.9"
+# The server itself uses only the Python standard library -- no runtime deps.
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv]
+# This is an app, not a library: don't try to build/install it as a package.
+package = false

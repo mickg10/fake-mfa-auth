@@ -1,0 +1,10 @@
+# runtime data
+*.db
+*.db-journal
+/data/
+
+# python / uv
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/

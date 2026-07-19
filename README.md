@@ -1,0 +1,94 @@
+# fake-mfa-auth
+
+> ## 🚨 NOT FOR PRODUCTION USE 🚨
+> A **test harness** for exercising MFA-protected flows. It stores known TOTP
+> seeds **in plaintext** in a local SQLite file and reveals **all of them at once**
+> behind a single password, so you have valid second-factor codes on tap while
+> testing or automating against systems that require MFA. Those are deliberate
+> conveniences for **throwaway test seeds** — use them, never real accounts, and
+> don't deploy this as real infrastructure. The name is "fake" on purpose.
+
+A single-page MFA (TOTP) "vault" server. You add authenticator secrets with no
+authentication at all; a master password gates only the *un-hide* and *delete*
+actions. When un-hidden it shows every stored secret plus its live 6-digit code,
+each with a copy-to-clipboard button. The UI is aggressively red and repeats
+**NOT FOR PRODUCTION USE** four times so nobody wires it into anything real.
+
+## What it does
+
+- One page, served on both `/` and `/mfa`.
+- **Add key** — label + base32 TOTP secret. No auth.
+- **Un-hide** — enter the master password to reveal all secrets + live codes.
+- **Delete** — per-row, also password-gated.
+- Codes are computed live in the browser (RFC 6238, SHA-1, 6 digits, 30s).
+- Backed by a local SQLite database (`mfa_vault.db`).
+
+## Run it (uv)
+
+```bash
+uv run python fake_mfa_server.py
+# or:
+make run
+```
+
+Then open <http://127.0.0.1:8000/> (or `/mfa`).
+
+### Configuration (environment variables)
+
+| Variable       | Default          | Meaning                              |
+| -------------- | ---------------- | ------------------------------------ |
+| `MFA_PASSWORD` | `changeme`       | master password for un-hide / delete |
+| `MFA_HOST`     | `127.0.0.1`      | bind address                         |
+| `MFA_PORT`     | `8000`           | bind port                            |
+| `MFA_DB`       | `./mfa_vault.db` | SQLite database path                 |
+
+```bash
+MFA_PASSWORD='hunter2' MFA_PORT=9000 make run
+```
+
+## Test
+
+```bash
+make test        # uv run pytest
+```
+
+## Docker (compose)
+
+```bash
+make docker_build   # docker compose build
+make docker_run     # docker compose up -d   (port 8000)
+make docker_stop    # docker compose down
+```
+
+Set a password for the container run:
+
+```bash
+MFA_PASSWORD='hunter2' make docker_run
+```
+
+Data persists in the `mfa-data` compose volume.
+
+## Make targets
+
+| Target          | Does                                    |
+| --------------- | --------------------------------------- |
+| `make test`     | run the test suite with uv + pytest     |
+| `make run`      | run the server locally                  |
+| `make docker_build` | build the image via docker compose  |
+| `make docker_run`   | start the container (detached)      |
+| `make docker_stop`  | stop and remove the container       |
+
+## Deliberate tradeoffs (why it's test-only)
+
+These are convenient for a test harness and unacceptable anywhere else — which is
+exactly why you keep it to throwaway seeds:
+
+- Seeds are stored and transmitted in cleartext.
+- Adding keys requires no authentication.
+- One password reveals everything; there's no per-key access control.
+- The default password is `changeme`.
+- Concentrating TOTP seeds in one place would defeat the point of a second factor
+  if those were real accounts.
+
+For your actual accounts, use a real authenticator app or password manager.
+**NOT FOR PRODUCTION USE.**

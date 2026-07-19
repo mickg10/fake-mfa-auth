@@ -1,0 +1,19 @@
+services:
+  fake-mfa-auth:
+    build: .
+    image: fake-mfa-auth:latest
+    container_name: fake-mfa-auth
+    ports:
+      - "8000:8000"
+    environment:
+      MFA_HOST: "0.0.0.0"
+      MFA_PORT: "8000"
+      # Override this. The default is intentionally terrible.
+      MFA_PASSWORD: "${MFA_PASSWORD:-changeme}"
+      MFA_DB: "/data/mfa_vault.db"
+    volumes:
+      - mfa-data:/data
+    restart: unless-stopped
+
+volumes:
+  mfa-data:
