@@ -51,6 +51,12 @@ wins when both are given, otherwise the env var, otherwise the default.
 | `--db`       | `MFA_DB`       | `/var/lib/mfa_vault.db` | SQLite database path                      |
 | `--base-path`| `MFA_BASE_PATH`| `` (root)        | mount prefix (e.g. `/mfa`) so it can be reverse-proxied under a sub-path; the UI serves its page and API under this prefix |
 
+**Open / no-password mode.** Set the password to empty or the sentinel
+`nopassword` (`MFA_PASSWORD=nopassword` or `--password nopassword`) and the master-
+password gate is turned **off**: the page loads **un-hidden by default**, and the
+reveal/delete/export/import actions no longer prompt for or require a password.
+Everything is fully exposed — only ever do this with throwaway test seeds.
+
 The default DB path (`/var/lib/mfa_vault.db`) needs write access, so it suits a
 root/service or Docker run. For local dev, `make run` overrides it to
 `./data/mfa_vault.db` so it works without root.

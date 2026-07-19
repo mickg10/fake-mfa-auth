@@ -303,3 +303,49 @@ def test_base_path_from_command_line(tmp_path):
     finally:
         proc.terminate()
         proc.wait(timeout=5)
+
+
+# --------------------------------------------------------------------------- #
+# open / no-password mode
+# --------------------------------------------------------------------------- #
+def test_password_disabled_and_check(monkeypatch):
+    monkeypatch.setattr(srv, "PASSWORD", "nopassword")
+    assert srv.password_disabled()
+    assert srv.check_password("literally anything")
+    assert srv.check_password(None)
+    monkeypatch.setattr(srv, "PASSWORD", "")
+    assert srv.password_disabled()
+    monkeypatch.setattr(srv, "PASSWORD", "s3cret")
+    assert not srv.password_disabled()
+    assert not srv.check_password("nope")
+
+
+@pytest.fixture
+def base_url_open(tmp_path, monkeypatch):
+    monkeypatch.setattr(srv, "DB_PATH", str(tmp_path / "test.db"))
+    monkeypatch.setattr(srv, "PASSWORD", "nopassword")
+    srv.init_db()
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        yield "http://127.0.0.1:%d" % port
+    finally:
+        httpd.shutdown()
+
+
+def test_open_mode_unhides_without_password(base_url_open):
+    status, body = _request(base_url_open + "/")
+    assert status == 200 and "const OPEN = true" in body
+    _json_request(base_url_open + "/api/keys", {"label": "GH", "secret": RFC_SECRET_B32})
+    status, data = _json_request(base_url_open + "/api/reveal", {"password": ""})
+    assert status == 200
+    assert data["keys"][0]["secret"] == RFC_SECRET_B32
+    assert len(data["keys"][0]["code"]) == 6
+    status, _ = _json_request(base_url_open + "/api/export", {"password": "whatever"})
+    assert status == 200
+
+
+def test_default_is_not_open(base_url):
+    status, body = _request(base_url + "/")
+    assert "const OPEN = false" in body
