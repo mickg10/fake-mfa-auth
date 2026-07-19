@@ -104,7 +104,15 @@ def totp_now(secret, step=30, digits=6):
     return str(code).zfill(digits)
 
 
+def password_disabled():
+    """Open / no-password mode: the gate is off and the vault un-hides by default.
+    Triggered when the password is empty or the sentinel 'nopassword'."""
+    return (not PASSWORD) or PASSWORD.strip().lower() == "nopassword"
+
+
 def check_password(pw):
+    if password_disabled():
+        return True
     return hmac.compare_digest(str(pw or ""), PASSWORD)
 
 
@@ -153,7 +161,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self._path()
         if path in ("/", "/mfa", "/mfa/"):
-            return self._html(PAGE.replace("__MFA_BASE__", BASE_PATH))
+            return self._html(PAGE.replace("__MFA_BASE__", BASE_PATH)
+                                  .replace("__MFA_OPEN__", "true" if password_disabled() else "false"))
         if path == "/api/keys":
             with db() as conn:
                 rows = conn.execute(
@@ -420,6 +429,9 @@ PAGE = r"""<!doctype html>
 <script>
 const state = { revealed: false, password: null, keys: [] };
 const BASE = "__MFA_BASE__";   // mount prefix injected by the server (e.g. "" or "/mfa")
+const OPEN = __MFA_OPEN__;      // no-password mode: un-hidden by default, no prompts
+// In open mode the master password is not enforced; use any placeholder for calls.
+function pwPrompt(msg) { return OPEN ? "open" : prompt(msg); }
 
 async function api(method, path, body) {
   const opts = { method, headers: {} };
@@ -584,7 +596,7 @@ async function tick() {
 setInterval(tick, 1000);
 
 async function reveal() {
-  const pw = prompt("Enter master password to un-hide every secret and live code:");
+  const pw = pwPrompt("Enter master password to un-hide every secret and live code:");
   if (pw === null) return;
   try {
     const data = await api("POST", "/api/reveal", { password: pw });
@@ -615,7 +627,7 @@ async function addKey(ev) {
 async function deleteKey(id, label) {
   if (!confirm('Delete "' + label + '"? This cannot be undone.')) return;
   let pw = state.password;
-  if (!pw) { pw = prompt("Enter master password to delete:"); if (pw === null) return; }
+  if (!pw) { pw = pwPrompt("Enter master password to delete:"); if (pw === null) return; }
   try {
     await api("POST", "/api/keys/" + id + "/delete", { password: pw });
     await loadKeys();
@@ -626,7 +638,7 @@ async function deleteKey(id, label) {
 // ---- export the whole database (all seeds) to a downloaded JSON file ----
 async function exportState() {
   let pw = state.password;
-  if (!pw) { pw = prompt("Enter master password to export all seeds to a file:"); if (pw === null) return; }
+  if (!pw) { pw = pwPrompt("Enter master password to export all seeds to a file:"); if (pw === null) return; }
   try {
     const data = await api("POST", "/api/export", { password: pw });
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
@@ -656,7 +668,7 @@ async function onImportFile(ev) {
   if (!Array.isArray(keys)) { alert("File has no \"keys\" array -- is it a fake-mfa-auth export?"); return; }
   if (!confirm("This REPLACES all current keys with " + keys.length + " from the file. Continue?")) return;
   let pw = state.password;
-  if (!pw) { pw = prompt("Enter master password to import (this overrides the database):"); if (pw === null) return; }
+  if (!pw) { pw = pwPrompt("Enter master password to import (this overrides the database):"); if (pw === null) return; }
   try {
     const res = await api("POST", "/api/import", { password: pw, keys });
     flash("Imported " + res.count + " seed(s) -- database overridden");
@@ -664,6 +676,7 @@ async function onImportFile(ev) {
   } catch (e) { alert("Import failed: " + e.message); }
 }
 
+if (OPEN) { state.revealed = true; state.password = "open"; }   // un-hidden by default
 loadKeys();
 </script>
 </body>
@@ -711,9 +724,13 @@ def main():
     print("=" * 68)
     print("  URL:       http://%s:%d%s/   (mount: %s)" % (HOST, PORT, BASE_PATH, BASE_PATH or "root"))
     print("  Database:  %s" % DB_PATH)
-    print("  Password:  %s" %
-          ("'changeme' (default -- override with --password or MFA_PASSWORD)"
-           if PASSWORD == "changeme" else "(set via --password or MFA_PASSWORD)"))
+    if password_disabled():
+        pw_note = "DISABLED -- open/no-password mode (un-hidden by default)"
+    elif PASSWORD == "changeme":
+        pw_note = "'changeme' (default -- override with --password or MFA_PASSWORD)"
+    else:
+        pw_note = "(set via --password or MFA_PASSWORD)"
+    print("  Password:  %s" % pw_note)
     print("=" * 68)
     try:
         httpd.serve_forever()
