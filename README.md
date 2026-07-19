@@ -20,6 +20,11 @@ each with a copy-to-clipboard button. The UI is aggressively red and repeats
 - **Add key** — label + base32 TOTP secret. No auth.
 - **Un-hide** — enter the master password to reveal all secrets + live codes.
 - **Delete** — per-row, also password-gated.
+- **Export state** — download the whole database as a JSON file (password-gated,
+  since it dumps every seed in cleartext).
+- **Import (override)** — upload such a JSON file to **replace** the entire
+  database (password-gated and all-or-nothing; the file must validate fully
+  before anything is written).
 - Codes are computed live in the browser (RFC 6238, SHA-1, 6 digits, 30s).
 - Backed by a local SQLite database (`mfa_vault.db`).
 

@@ -143,3 +143,49 @@ def test_add_rejects_missing_and_invalid(base_url):
     assert status == 400
     status, _ = _json_request(base_url + "/api/keys", {"label": "x", "secret": "not base32 !!"})
     assert status == 400
+
+
+def test_export_requires_password_and_dumps_seeds(base_url):
+    _json_request(base_url + "/api/keys", {"label": "GitHub", "secret": RFC_SECRET_B32})
+
+    status, _ = _json_request(base_url + "/api/export", {"password": "wrong"})
+    assert status == 401
+
+    status, data = _json_request(base_url + "/api/export", {"password": "s3cret"})
+    assert status == 200
+    assert data["format"] == "fake-mfa-auth"
+    assert data["keys"][0]["label"] == "GitHub"
+    assert data["keys"][0]["secret"] == RFC_SECRET_B32
+
+
+def test_import_overrides_database(base_url):
+    # seed one key that import should wipe
+    _json_request(base_url + "/api/keys", {"label": "old", "secret": RFC_SECRET_B32})
+
+    payload = {"keys": [
+        {"label": "imported-a", "secret": "JBSWY3DPEHPK3PXP"},
+        {"label": "imported-b", "secret": "GEZDGNBVGY3TQOJQ"},
+    ]}
+
+    status, _ = _json_request(base_url + "/api/import", {"password": "wrong", **payload})
+    assert status == 401
+
+    status, data = _json_request(base_url + "/api/import", {"password": "s3cret", **payload})
+    assert status == 200 and data["count"] == 2
+
+    status, listing = _json_request(base_url + "/api/keys")
+    labels = sorted(k["label"] for k in listing["keys"])
+    assert labels == ["imported-a", "imported-b"]  # "old" is gone
+
+
+def test_import_rejects_invalid_without_touching_db(base_url):
+    _json_request(base_url + "/api/keys", {"label": "keep-me", "secret": RFC_SECRET_B32})
+
+    bad = {"keys": [{"label": "ok", "secret": "JBSWY3DPEHPK3PXP"},
+                    {"label": "bad", "secret": "not base32 !!"}]}
+    status, _ = _json_request(base_url + "/api/import", {"password": "s3cret", **bad})
+    assert status == 400
+
+    # the pre-existing key must be untouched (all-or-nothing import)
+    status, listing = _json_request(base_url + "/api/keys")
+    assert [k["label"] for k in listing["keys"]] == ["keep-me"]

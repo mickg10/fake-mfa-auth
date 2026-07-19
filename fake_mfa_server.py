@@ -148,6 +148,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._add_key()
         if path == "/api/reveal":
             return self._reveal()
+        if path == "/api/export":
+            return self._export()
+        if path == "/api/import":
+            return self._import()
         if path.startswith("/api/keys/") and path.endswith("/delete"):
             return self._delete_key(path)
         return self._json({"error": "not found"}, 404)
@@ -201,6 +205,52 @@ class Handler(BaseHTTPRequestHandler):
         with db() as conn:
             conn.execute("DELETE FROM keys WHERE id=?", (key_id,))
         return self._json({"ok": True})
+
+    def _export(self):
+        # Dumps every seed in cleartext, so it is gated like the reveal.
+        data = self._read_json()
+        if not check_password(data.get("password")):
+            return self._json({"error": "wrong password"}, 401)
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT label, secret, created_at FROM keys ORDER BY id"
+            ).fetchall()
+        return self._json({
+            "format": "fake-mfa-auth",
+            "version": 1,
+            "exported_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+            "keys": [dict(r) for r in rows],
+        })
+
+    def _import(self):
+        # Destructive: replaces the whole database, so it is gated like delete.
+        data = self._read_json()
+        if not check_password(data.get("password")):
+            return self._json({"error": "wrong password"}, 401)
+        keys = data.get("keys")
+        if not isinstance(keys, list):
+            return self._json({"error": "payload has no 'keys' list"}, 400)
+        now = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+        clean = []
+        for entry in keys:
+            if not isinstance(entry, dict):
+                return self._json({"error": "each key must be an object"}, 400)
+            label = str(entry.get("label", "")).strip()
+            secret = str(entry.get("secret", "")).strip()
+            if not label or not is_valid_secret(secret):
+                return self._json(
+                    {"error": "invalid entry: every key needs a label and a valid base32 secret"},
+                    400,
+                )
+            created = str(entry.get("created_at") or now)
+            clean.append((label, normalize_secret(secret), created))
+        # All-or-nothing: only touch the DB once the whole payload validates.
+        with db() as conn:
+            conn.execute("DELETE FROM keys")
+            conn.executemany(
+                "INSERT INTO keys(label, secret, created_at) VALUES(?,?,?)", clean
+            )
+        return self._json({"ok": True, "count": len(clean)})
 
 
 # --------------------------------------------------------------------------- #
@@ -318,6 +368,9 @@ PAGE = r"""<!doctype html>
     <div class="controls">
       <button id="unhide-btn" onclick="reveal()">&#128065; Un-hide (password required)</button>
       <button id="hide-btn" class="ghost" onclick="hide()" style="display:none">&#128584; Hide again</button>
+      <button id="export-btn" class="ghost" onclick="exportState()">&#11015;&#65039; Export state</button>
+      <button id="import-btn" class="ghost" onclick="importState()">&#11014;&#65039; Import (override)</button>
+      <input id="import-file" type="file" accept="application/json,.json" style="display:none" onchange="onImportFile(event)">
       <div id="countdown-wrap" style="display:none">
         <span id="countdown-text"></span>
         <div id="countbar"><div id="countdown"></div></div>
@@ -334,8 +387,8 @@ PAGE = r"""<!doctype html>
   <div class="banner">Not For Production Use</div>
 
   <footer>
-    Local toy. Everything is in <span class="mono">mfa_vault.db</span> in cleartext.
-    Master password gates only the reveal and delete actions.
+    Local test harness. Everything is in <span class="mono">mfa_vault.db</span> in cleartext.
+    Master password gates the reveal, delete, export and import actions.
   </footer>
 </main>
 
@@ -544,6 +597,47 @@ async function deleteKey(id, label) {
     await loadKeys();
     flash("Key deleted");
   } catch (e) { alert("Could not delete: " + e.message); }
+}
+
+// ---- export the whole database (all seeds) to a downloaded JSON file ----
+async function exportState() {
+  let pw = state.password;
+  if (!pw) { pw = prompt("Enter master password to export all seeds to a file:"); if (pw === null) return; }
+  try {
+    const data = await api("POST", "/api/export", { password: pw });
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "fake-mfa-auth-export-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json";
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+    flash("Exported " + data.keys.length + " seed(s)");
+  } catch (e) { alert("Export failed: " + e.message); }
+}
+
+// ---- import a JSON file, OVERRIDING the entire database ----
+function importState() {
+  document.getElementById("import-file").click();
+}
+
+async function onImportFile(ev) {
+  const file = ev.target.files[0];
+  ev.target.value = "";  // let the same file be picked again later
+  if (!file) return;
+  let payload;
+  try { payload = JSON.parse(await file.text()); }
+  catch (e) { alert("That file is not valid JSON: " + e.message); return; }
+  const keys = payload && payload.keys;
+  if (!Array.isArray(keys)) { alert("File has no \"keys\" array -- is it a fake-mfa-auth export?"); return; }
+  if (!confirm("This REPLACES all current keys with " + keys.length + " from the file. Continue?")) return;
+  let pw = state.password;
+  if (!pw) { pw = prompt("Enter master password to import (this overrides the database):"); if (pw === null) return; }
+  try {
+    const res = await api("POST", "/api/import", { password: pw, keys });
+    flash("Imported " + res.count + " seed(s) -- database overridden");
+    await loadKeys();
+  } catch (e) { alert("Import failed: " + e.message); }
 }
 
 loadKeys();
