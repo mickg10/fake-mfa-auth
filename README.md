@@ -48,7 +48,11 @@ wins when both are given, otherwise the env var, otherwise the default.
 | `--password` | `MFA_PASSWORD` | `changeme`       | master password (un-hide/delete/export/import)   |
 | `--host`     | `MFA_HOST`     | `127.0.0.1`      | bind address                                     |
 | `--port`     | `MFA_PORT`     | `8000`           | bind port                                        |
-| `--db`       | `MFA_DB`       | `./mfa_vault.db` | SQLite database path                             |
+| `--db`       | `MFA_DB`       | `/var/lib/mfa_vault.db` | SQLite database path                      |
+
+The default DB path (`/var/lib/mfa_vault.db`) needs write access, so it suits a
+root/service or Docker run. For local dev, `make run` overrides it to
+`./data/mfa_vault.db` so it works without root.
 
 ```bash
 # these two are equivalent:
@@ -76,7 +80,13 @@ Set a password for the container run:
 MFA_PASSWORD='hunter2' make docker_run
 ```
 
-Data persists in the `mfa-data` compose volume.
+**Persistence:** the DB lives at `/var/lib/mfa_vault.db` inside the container,
+backed by the named volume `mfa-data`. It survives `make docker_stop`
+(`docker compose down`), rebuilds, and restarts. It is **destroyed** only by an
+explicit `docker compose down -v` or `docker volume rm fake-mfa-auth_mfa-data`.
+To keep the DB as a plain file on the host instead (survives even `down -v`),
+swap the volume line in `docker-compose.yml` for a bind mount, e.g.
+`- ./data:/var/lib`.
 
 ## Make targets
 

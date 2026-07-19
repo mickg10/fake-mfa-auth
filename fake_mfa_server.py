@@ -22,7 +22,7 @@ variables, falling back to defaults (flag > env > default):
     --password / MFA_PASSWORD   master password (un-hide/delete/export/import)  default: "changeme"
     --host     / MFA_HOST       bind address                                    default: 127.0.0.1
     --port     / MFA_PORT       bind port                                       default: 8000
-    --db       / MFA_DB         sqlite file path                                default: ./mfa_vault.db
+    --db       / MFA_DB         sqlite file path                                default: /var/lib/mfa_vault.db
 """
 
 import argparse
@@ -36,8 +36,7 @@ import struct
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.environ.get("MFA_DB", os.path.join(HERE, "mfa_vault.db"))
+DB_PATH = os.environ.get("MFA_DB", "/var/lib/mfa_vault.db")
 PASSWORD = os.environ.get("MFA_PASSWORD", "changeme")
 HOST = os.environ.get("MFA_HOST", "127.0.0.1")
 PORT = int(os.environ.get("MFA_PORT", "8000"))
@@ -53,6 +52,9 @@ def db():
 
 
 def init_db():
+    parent = os.path.dirname(DB_PATH)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     with db() as conn:
         conn.execute(
             """CREATE TABLE IF NOT EXISTS keys(
@@ -677,7 +679,13 @@ def main():
     if args.db is not None:
         DB_PATH = args.db
 
-    init_db()
+    try:
+        init_db()
+    except (sqlite3.OperationalError, OSError) as exc:
+        print("ERROR: cannot open the database at %s (%s)." % (DB_PATH, exc))
+        print("       The default /var/lib path needs write access -- run as root or in Docker,")
+        print("       or pass --db (or set MFA_DB) to a writable path, e.g. ./data/mfa_vault.db")
+        raise SystemExit(1)
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
     print("=" * 68)
     print("  fake-mfa-auth  ---  NOT FOR PRODUCTION USE")

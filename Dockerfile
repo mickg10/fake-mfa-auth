@@ -11,10 +11,10 @@ RUN uv sync --no-dev
 COPY fake_mfa_server.py ./
 
 ENV MFA_HOST=0.0.0.0 \
-    MFA_PORT=8000 \
-    MFA_DB=/data/mfa_vault.db
+    MFA_PORT=8000
 
-VOLUME ["/data"]
+# DB uses the code default /var/lib/mfa_vault.db; persist /var/lib via a volume.
+VOLUME ["/var/lib"]
 EXPOSE 8000
 
 CMD ["uv", "run", "python", "fake_mfa_server.py"]

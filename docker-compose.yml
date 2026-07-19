@@ -10,9 +10,9 @@ services:
       MFA_PORT: "8000"
       # Override this. The default is intentionally terrible.
       MFA_PASSWORD: "${MFA_PASSWORD:-changeme}"
-      MFA_DB: "/data/mfa_vault.db"
+      # DB uses the code default: /var/lib/mfa_vault.db (persisted by the volume below).
     volumes:
-      - mfa-data:/data
+      - mfa-data:/var/lib
     restart: unless-stopped
 
 volumes:

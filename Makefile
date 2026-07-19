@@ -8,8 +8,8 @@ help: ## Show this help
 test: ## Run the test suite (uv + pytest)
 	uv run pytest -q
 
-run: ## Run the server locally (http://127.0.0.1:8000/ and /mfa)
-	uv run python fake_mfa_server.py
+run: ## Run the server locally (DB in ./data so it works without root)
+	uv run python fake_mfa_server.py --db ./data/mfa_vault.db
 
 docker_build: ## Build the image via docker compose
 	docker compose build
